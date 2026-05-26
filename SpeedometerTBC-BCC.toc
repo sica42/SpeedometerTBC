@@ -1,0 +1,8 @@
+## Interface: 20503
+## Title: Speedometer
+## Author: Sica
+## Version: 0.6
+## Notes: Shows your current running speed
+## SavedVariablesPerCharacter: SpeedometerDB
+
+Speedometer.lua

@@ -1,4 +1,4 @@
-## Interface: 11200
+## Interface: 20400
 ## Title: Speedometer
 ## Author: Sica
 ## Version: 0.6
@@ -6,4 +6,3 @@
 ## SavedVariablesPerCharacter: SpeedometerDB
 
 Speedometer.lua
-Zones.lua

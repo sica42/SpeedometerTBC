@@ -13,30 +13,24 @@ function Speedometer:init()
     self.frame:RegisterEvent( k )
   end
 
-  self.speed_samples = {}
-  self.max_samples = 5
-  self.in_combat = false
-  self.is_mounted = false
-  self.plainsrunning = 0
-  self.on_boat = nil
-  self.zone_width = 0
-  self.zone_height = 0
-  self.status_debounce = {
-    current = nil,
-    previous = nil,
-    candidate = nil,
-    start_time = 0,
-  }
   self.api = getfenv( 0 )
   self.db = {}
+  self.food = { "Food" }
+  self.drink = { "Drink", "Underspore Pod" }
+  self.dropdown = CreateFrame( "Frame", "SpeedometerDropdown", self.frame, "UIDropDownMenuTemplate" )
+
+  local origEmote = DoEmote
+  DoEmote = function( event, ... )
+    if event == "DANCE" then
+      m.is_dancing = true
+    end
+
+    return origEmote( event, ... )
+  end
 
   SLASH_SPEEDOMETER1 = "/sm"
   SLASH_SPEEDOMETER2 = "/speedometer"
   SlashCmdList[ "SPEEDOMETER" ] = Speedometer.handle_slash
-
-  self.dropdown = CreateFrame( "Frame", "SpeedometerDropdown", self.frame, "UIDropDownMenuTemplate" )
-  self.tooltip = CreateFrame( "GameTooltip", "SpeedometerTooltip", UIParent, "GameTooltipTemplate" )
-  self.tooltip:SetOwner( WorldFrame, "ANCHOR_NONE" )
 end
 
 function Speedometer.events:PLAYER_LOGIN()
@@ -56,146 +50,95 @@ function Speedometer.events:PLAYER_LOGIN()
   self:update_skin()
 end
 
-function Speedometer.events:PLAYER_ENTERING_WORLD()
-  SetMapToCurrentZone()
-  self.map_zone_id = GetCurrentMapZone()
-  self.zone_width, self.zone_height = ZONE_SIZES:get_current_zone_size()
-  self.in_combat = false
-end
-
-function Speedometer.events:ZONE_CHANGED_NEW_AREA()
-  SetMapToCurrentZone()
-  self.map_zone_id = GetCurrentMapZone()
-  self.zone_width, self.zone_height = ZONE_SIZES:get_current_zone_size()
-end
-
-function Speedometer.events:ZONE_CHANGED_INDOORS()
-  if self.map_zone_id ~= GetCurrentMapZone() then
-    self.map_zone_id = GetCurrentMapZone()
-    self.zone_width, self.zone_height = ZONE_SIZES:get_current_zone_size()
+function Speedometer.events:UNIT_AURA( unitId )
+  if unitId == "player" and not UnitAffectingCombat( "player" ) then
+    self:scan_auras()
   end
 end
 
-function Speedometer.events:ZONE_CHANGED()
-  if self.map_zone_id ~= GetCurrentMapZone() then
-    self.map_zone_id = GetCurrentMapZone()
-    self.zone_width, self.zone_height = ZONE_SIZES:get_current_zone_size()
-  end
-end
+function Speedometer:scan_auras()
+  self.is_eating = false
+  self.is_drinking = false
+  self.is_fd = false
 
-function Speedometer.events:PLAYER_REGEN_DISABLED()
-  self.in_combat = true
-end
+  for i = 1, 40 do
+    local name = UnitAura( "player", i )
+    if not name then break end
 
-function Speedometer.events:PLAYER_REGEN_ENABLED()
-  self.in_combat = false
-end
-
-function Speedometer.events:PLAYER_AURAS_CHANGED()
-  local buff_index = 1
-  self.is_mounted = false
-  self.plainsrunning = 0
-
-  while true do
-    local texture = UnitBuff( "player", buff_index )
-    if not texture then
-      return
+    if name == "Feign Death" then
+      self.is_fd = true
+      break
     end
 
-    self.tooltip:ClearLines()
-    self.tooltip:SetUnitBuff( "player", buff_index )
-
-    local text = self.api[ "SpeedometerTooltipTextLeft1" ]:GetText()
-    if text and (string.find( text, "Plainsrunning" )) then
-      self.plainsrunning = self.plainsrunning + 1
+    for _, food in ipairs( self.food ) do
+      if string.find( name, food, nil, true ) then
+        self.is_eating = true
+        break
+      end
     end
 
-    text = self.api[ "SpeedometerTooltipTextLeft2" ]:GetText()
-    if text and (string.find( text, "Riding" ) or string.find( text, "Slow and steady..." )) then
-      self.is_mounted = true
+    for _, drink in ipairs( self.drink ) do
+      if string.find( name, drink, nil, true ) then
+        self.is_drinking = true
+        break
+      end
     end
 
-    buff_index = buff_index + 1
+    self:on_update()
   end
 end
 
 function Speedometer:on_update()
-  local x, y = GetPlayerMapPosition( "player" )
-  local unit = self.db.use_metric and "m/s" or "yd/s"
   local now = GetTime()
+  local dt = now - (self.prev_time or 0)
 
-  if self.prev_x and self.prev_y and self.prev_time then
-    local dt = now - self.prev_time
-    if dt > 0.1 then
-      local width, height = self.zone_width, self.zone_height
+  if dt > 0.1 then
+    local speed = GetUnitSpeed( "player" )
+    local unit = self.db.use_metric and "m/s" or "yd/s"
+    local displaySpeed = self.db.use_metric and speed * 0.9144 or speed
 
-      if not width or not height then
-        self.text_status:SetText( "No zone data" )
-        return
+    if speed > 0 then
+      self.is_dancing = false
+      self.is_bandaging = false
+    else
+      local spell = UnitChannelInfo( "player" )
+      if spell then
+        if string.find( spell, "First Aid", nil, true ) then
+          self.is_bandaging = true
+        end
+      else
+        self.is_bandaging = false
       end
-
-      local dx = (x - self.prev_x) * width
-      local dy = (y - self.prev_y) * height
-      local dist = math.sqrt( dx * dx + dy * dy )
-      local speed = dist / dt
-
-      if speed < 0 or speed > 100 then
-        speed = self.speed_samples[ getn( self.speed_samples ) ]
-      end
-
-      table.insert( self.speed_samples, speed )
-      if getn( self.speed_samples ) > self.max_samples then
-        table.remove( self.speed_samples, 1 )
-      end
-
-      local total = 0
-      for _, s in ipairs( self.speed_samples ) do
-        total = total + s
-      end
-
-      local avg_speed = total / getn( self.speed_samples )
-      local display_speed = self.db.use_metric and (avg_speed * 0.9144) or avg_speed
-
-      self.text_speed:SetText( string.format( "Speed: %.1f %s", display_speed, unit ) )
-      self:update_status( now, avg_speed )
-
-      self.prev_x, self.prev_y, self.prev_time = x, y, now
     end
-  else
-    self.prev_x, self.prev_y, self.prev_time = x, y, now
+
+    self.text_speed:SetText( string.format( "Speed: %.1f %s", displaySpeed, unit ) )
+    self:update_status( speed )
+
+    self.prev_time = now
   end
 end
 
-function Speedometer.dropdown_initialize( level )
+function Speedometer.dropdown_initialize( self, level )
   local info = {}
 
   if level == 1 then
     info.text = m.db.use_metric and "Use Imperial (yards)" or "Use Metric (meters)"
+    info.notCheckable = true
     info.arg1 = "use_metric"
-    info.func = function( setting )
+    info.func = function( _, setting )
       m.db[ setting ] = not m.db[ setting ]
     end
     UIDropDownMenu_AddButton( info )
 
     info.text = "Show status"
     info.arg1 = "show_status"
+    info.notCheckable = false
     info.checked = m.db.show_status
     UIDropDownMenu_AddButton( info )
 
-    ---@diagnostic disable-next-line: undefined-global
-    if gOutfitter_Settings then
-      info.text = "Auto-equip \"Swimming\" outfit"
-      info.arg1 = "autoequip_swimming"
-      info.checked = m.db.autoequip_swimming
-      UIDropDownMenu_AddButton( info )
-      info.text = "Auto-unequip \"Swimming\" outfit"
-      info.arg1 = "autounequip_swimming"
-      info.checked = m.db.autounequip_swimming
-      UIDropDownMenu_AddButton( info )
-    end
-
     info.func = nil
     info.text = "Skin"
+    info.notCheckable = true
     info.menuList = "Skin"
     info.hasArrow = true
     info.checked = false
@@ -208,7 +151,7 @@ function Speedometer.dropdown_initialize( level )
     info.arg1 = "Classic"
     info.hasArrow = false
     info.checked = m.db.skin == info.arg1
-    info.func = function( skin )
+    info.func = function( _, skin )
       m.db.skin = skin
       m:update_skin()
       CloseDropDownMenus()
@@ -270,9 +213,8 @@ function Speedometer:update_skin()
   end
 end
 
----@param current_time number
 ---@param speed number
-function Speedometer:update_status( current_time, speed )
+function Speedometer:update_status( speed )
   if self.db.show_status and not self.text_status:IsShown() then
     self.frame:SetHeight( 50 )
     self.text_status:Show()
@@ -284,71 +226,59 @@ function Speedometer:update_status( current_time, speed )
     return
   end
 
-  local new_state = self.classify_speed( speed or 0 )
-  local sdb = self.status_debounce
-
-  -- Keep flying until we stand still
-  if sdb.previous == "Flying" and new_state ~= "Standing" then
-    return
-  elseif self.is_mounted then
-    new_state = "Mounted"
-  elseif self.plainsrunning > 0 and new_state == "Running" then
-    new_state = "Plainsrunning" .. string.rep("+", self.plainsrunning-1)
+  local state
+  if UnitOnTaxi( "player" ) then
+    state = "En Route"
+  elseif IsFlying() then
+    state = "Flying"
+  elseif IsSwimming() then
+    state = "Swimming"
+  elseif IsMounted() then
+    state = "Mounted"
+  elseif self.is_fd then
+    state = "Playing Dead"
+  elseif self.is_eating or self.is_drinking then
+    state = self.is_eating and "Eating" or ""
+    state = state .. (self.is_eating and self.is_drinking and " & " or "") .. (self.is_drinking and "Drinking" or "")
+  elseif self.is_dancing then
+    state = "Dancing"
   end
 
-  if sdb.candidate ~= new_state then
-    sdb.candidate = new_state
-    sdb.start_time = current_time
-  elseif current_time - m.status_debounce.start_time >= 0.7 then
-    if sdb.current ~= sdb.candidate then
-      sdb.current = sdb.candidate
-      self.text_status:SetText( sdb.current )
-
-      if sdb.current == "Swimming" or sdb.previous == "Swimming" then
-        self.outfitter_swimming( sdb.current == "Swimming" )
-      end
-
-      sdb.previous = sdb.current
-    end
+  if not state then
+    state = self.classify_speed( speed or 0 )
   end
+
+  self.text_status:SetText( state )
 end
 
 function Speedometer.classify_speed( speed )
   if speed < 0.1 then
-    return m.in_combat and "In combat" or "Standing"
+    if UnitAffectingCombat( "player" ) then
+      return "In Combat"
+    else
+      if m.is_bandaging then
+        return "Bandaging"
+      end
+
+      local _, _, _, _, _, isTradeSkill = UnitCastingInfo("player")
+      if isTradeSkill then
+        return "Crafting"
+      end
+
+      if IsResting() then
+        return "Resting"
+      end
+
+      return "Standing"
+    end
   elseif speed < 3 then
     return "Walking"
   elseif speed < 4.6 then
     return "Moonwalking"
-  elseif speed < 6.6 then
-    return "Swimming"
   elseif speed < 14 then
     return "Running"
-  elseif speed < 20 then
-    return "Mounted"
-  elseif speed < 40 then
-    return "Flying"
   else
     return "Unknown"
-  end
-end
-
-function Speedometer.outfitter_swimming( equip, force )
-  if (m.db.autoequip_swimming and equip) or (m.db.autounequip_swimming and not equip) or force then
-    ---@diagnostic disable-next-line: undefined-global
-    if gOutfitter_Settings then
-      ---@diagnostic disable-next-line: undefined-global
-      local vOutfit = Outfitter_FindOutfitByName( "Swimming" )
-
-      ---@diagnostic disable-next-line: undefined-global
-      if vOutfit and Outfitter_WearingOutfit( vOutfit ) and not equip then
-        ---@diagnostic disable-next-line: undefined-global
-        Outfitter_RemoveOutfit( vOutfit )
-      elseif vOutfit and equip then
-        ---@diagnostic disable-next-line: undefined-global
-        Outfitter_WearOutfit( vOutfit )
-      end
-    end
   end
 end
 
@@ -358,7 +288,7 @@ function Speedometer:create_frame()
   if IsAddOnLoaded( "pfUI" ) and pfUI and pfUI.api and pfUI.env and pfUI.env.C then
     width = 100
   end
-  local frame = CreateFrame( "Frame", "SpeedometerFrame", UIParent )
+  local frame = CreateFrame( "Frame", "SpeedometerFrame", UIParent, "BackdropTemplate" )
   frame:SetWidth( width )
   frame:EnableMouse( true )
   frame:SetMovable( true )
@@ -375,28 +305,32 @@ function Speedometer:create_frame()
     self.db.pos = { point = point, relative_point = relative_point, x = x, y = y }
   end )
 
-  frame:SetScript( "OnMouseUp", function()
+  frame:SetScript( "OnMouseUp", function( _, arg1 )
     if arg1 == "RightButton" then
       self:show_dropdown()
     end
-    if arg1 == "LeftButton" and m.db.unequip_click then
-      self.outfitter_swimming( false, true )
-    end
   end )
 
-  frame:SetScript( "OnEvent", function()
+  frame:SetScript( "OnEvent", function( _, event, ... )
     if self.events[ event ] then
-      self.events[ event ]( self )
+      self.events[ event ]( self, ... )
     end
   end )
 
   self.text_speed = frame:CreateFontString( nil, "OVERLAY", "GameFontNormal" )
-  self.text_speed:SetPoint( "Top", frame, "Top", 0, -10 )
+  self.text_speed:SetPoint( "TOP", frame, "TOP", 0, -10 )
 
   self.text_status = frame:CreateFontString( nil, "OVERLAY", "GameFontNormal" )
-  self.text_status:SetPoint( "Bottom", frame, "Bottom", 0, 10 )
+  self.text_status:SetPoint( "BOTTOM", frame, "BOTTOM", 0, 10 )
 
   return frame
+end
+
+---@param message string
+---@param short boolean?
+function Speedometer.info( message, short )
+  local tag = string.format( "%s%s|r", "|cff4e8a00", short and "SM" or "Speedometer" )
+  DEFAULT_CHAT_FRAME:AddMessage( string.format( "%s: %s", tag, message ) )
 end
 
 Speedometer:init()
